@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UPI Offline Mesh Demo</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", Tahoma, sans-serif;
+      background: #0d1117;
+      color: #e6edf3;
+    }
+    main { max-width: 1180px; margin: 0 auto; padding: 24px; }
+    h1 { margin: 0 0 6px; font-size: 30px; }
+    h2 { color: #58a6ff; font-size: 18px; margin: 0 0 12px; }
+    section, .controls {
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      padding: 16px;
+    }
+    .muted { color: #8b949e; font-size: 13px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px; }
+    .controls { margin-top: 18px; }
+    .step { margin-top: 14px; }
+    select, input {
+      background: #0d1117;
+      color: #e6edf3;
+      border: 1px solid #30363d;
+      border-radius: 4px;
+      padding: 7px 9px;
+      margin: 4px;
+    }
+    button {
+      background: #238636;
+      color: #fff;
+      border: 0;
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-weight: 650;
+      cursor: pointer;
+      margin: 4px;
+    }
+    button.secondary { background: #1f6feb; }
+    button.danger { background: #da3633; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #30363d; }
+    th { color: #8b949e; font-size: 12px; text-transform: uppercase; }
+    .device {
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 10px;
+      margin-bottom: 8px;
+      background: #0d1117;
+    }
+    .bridge { border-color: #2ea043; background: #062512; }
+    .packet-id {
+      display: inline-block;
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      background: #21262d;
+      border-radius: 4px;
+      padding: 2px 6px;
+      margin: 4px 4px 0 0;
+    }
+    .balance, .status-SETTLED { color: #56d364; font-weight: 700; }
+    .status-REJECTED, .status-INVALID { color: #f85149; font-weight: 700; }
+    .status-DUPLICATE_DROPPED { color: #d29922; font-weight: 700; }
+    #log {
+      background: #010409;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 12px;
+      height: 210px;
+      overflow: auto;
+      white-space: pre-wrap;
+      color: #7ee787;
+      font: 12px Consolas, monospace;
+    }
+    @media (max-width: 800px) {
+      main { padding: 14px; }
+      .grid { grid-template-columns: 1fr; }
+      input, select, button { width: 100%; margin-left: 0; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <h1>UPI Offline Mesh Demo</h1>
+  <div class="muted">Encrypted packets gossip through offline phones until a bridge uploads them for exactly-once settlement.</div>
+
+  <div class="controls">
+    <h2>Demo Flow</h2>
+    <div class="step">
+      <strong>1. Compose payment</strong>
+      <select id="senderVpa">
+        <option>alice@demo</option>
+        <option>bob@demo</option>
+        <option>carol@demo</option>
+      </select>
+      <select id="receiverVpa">
+        <option>bob@demo</option>
+        <option>carol@demo</option>
+        <option>alice@demo</option>
+        <option>dave@demo</option>
+      </select>
+      <input id="amount" type="number" value="500" min="1" step="1">
+      <input id="pin" type="text" value="1234" maxlength="4">
+      <button onclick="sendPacket()">Inject into Mesh</button>
+    </div>
+    <div class="step">
+      <strong>2. Gossip rounds</strong>
+      <button class="secondary" onclick="gossip()">Run Gossip Round</button>
+    </div>
+    <div class="step">
+      <strong>3. Bridge upload</strong>
+      <button class="secondary" onclick="flushBridges()">Bridges Upload to Backend</button>
+    </div>
+    <div class="step">
+      <strong>4. Reset and repeat duplicates</strong>
+      <button class="danger" onclick="resetMesh()">Reset Mesh + Cache</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <section>
+      <h2>Mesh Devices</h2>
+      <div id="devices"></div>
+      <div id="cacheInfo" class="muted"></div>
+    </section>
+    <section>
+      <h2>Account Balances</h2>
+      <table id="accounts-table"><thead><tr><th>VPA</th><th>Holder</th><th>Balance</th></tr></thead><tbody></tbody></table>
+    </section>
+  </div>
+
+  <section style="margin-top:16px">
+    <h2>Transaction Ledger</h2>
+    <table id="tx-table"><thead><tr><th>ID</th><th>From</th><th>To</th><th>Amount</th><th>Status</th><th>Bridge</th><th>Hops</th><th>Settled</th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section style="margin-top:16px">
+    <h2>Activity Log</h2>
+    <div id="log"></div>
+  </section>
+</main>
+
+<script>
+function log(msg) {
+  const el = document.getElementById("log");
+  el.textContent = "[" + new Date().toLocaleTimeString() + "] " + msg + "\n" + el.textContent;
+}
+
+async function refresh() {
+  const mesh = await fetch("/api/mesh/state").then(r => r.json());
+  document.getElementById("devices").innerHTML = mesh.devices.map(d => `
+    <div class="device ${d.hasInternet ? "bridge" : ""}">
+      <strong>${d.deviceId}</strong>
+      <span class="muted">${d.hasInternet ? "4G bridge" : "offline"}; holding ${d.packetCount} packet(s)</span>
+      <div>${d.packetIds.map(id => `<span class="packet-id">${id}</span>`).join("")}</div>
+    </div>`).join("");
+  document.getElementById("cacheInfo").textContent = "Idempotency cache size: " + mesh.idempotencyCacheSize;
+
+  const accounts = await fetch("/api/accounts").then(r => r.json());
+  document.querySelector("#accounts-table tbody").innerHTML = accounts.map(a => `
+    <tr><td>${a.vpa}</td><td>${a.holderName}</td><td class="balance">₹${Number(a.balance).toFixed(2)}</td></tr>`).join("");
+
+  const txs = await fetch("/api/transactions").then(r => r.json());
+  document.querySelector("#tx-table tbody").innerHTML = txs.map(t => `
+    <tr>
+      <td>${t.id}</td><td>${t.senderVpa}</td><td>${t.receiverVpa}</td>
+      <td class="balance">₹${Number(t.amount).toFixed(2)}</td>
+      <td class="status-${t.status}">${t.status}</td><td>${t.bridgeNodeId}</td>
+      <td>${t.hopCount}</td><td class="muted">${new Date(t.settledAt).toLocaleTimeString()}</td>
+    </tr>`).join("");
+}
+
+async function sendPacket() {
+  const body = {
+    senderVpa: document.getElementById("senderVpa").value,
+    receiverVpa: document.getElementById("receiverVpa").value,
+    amount: Number(document.getElementById("amount").value),
+    pin: document.getElementById("pin").value,
+    ttl: 5,
+    startDevice: "phone-alice"
+  };
+  const result = await fetch("/api/demo/send", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}).then(r => r.json());
+  log("Packet " + result.packetId.substring(0, 8) + " encrypted and injected at " + result.injectedAt);
+  await refresh();
+}
+
+async function gossip() {
+  const result = await fetch("/api/mesh/gossip", {method: "POST"}).then(r => r.json());
+  log("Gossip transfers: " + result.transfers + " " + JSON.stringify(result.deviceCounts));
+  await refresh();
+}
+
+async function flushBridges() {
+  const result = await fetch("/api/mesh/flush", {method: "POST"}).then(r => r.json());
+  log(result.uploadsAttempted + " bridge upload(s)");
+  result.results.forEach(r => log(r.bridgeNode + " packet " + r.packetId + " -> " + r.outcome + (r.reason ? " (" + r.reason + ")" : "")));
+  await refresh();
+}
+
+async function resetMesh() {
+  await fetch("/api/mesh/reset", {method: "POST"});
+  log("mesh and idempotency cache cleared");
+  await refresh();
+}
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

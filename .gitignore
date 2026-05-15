@@ -1,0 +1,11 @@
+*.log
+.idea/
+*.iml
+.vscode/
+.DS_Store
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+upimesh.db
+upimesh.db-*
