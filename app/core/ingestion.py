@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -70,14 +70,26 @@ def settle(
     if amount_paise <= 0:
         raise ValueError("amount_must_be_positive")
 
-    status = "SETTLED"
-    if sender.balance_paise < amount_paise:
-        status = "REJECTED"
+    # Debit and the sufficient-funds check happen in ONE statement. Reading the
+    # balance into Python and writing back a computed number lets two concurrent
+    # settlements both read the old value and clobber each other's write.
+    debited = db.execute(
+        update(Account)
+        .where(Account.vpa == instruction.senderVpa, Account.balance_paise >= amount_paise)
+        .values(balance_paise=Account.balance_paise - amount_paise, version=Account.version + 1)
+        .execution_options(synchronize_session=False)
+    )
+
+    if debited.rowcount == 1:
+        status = "SETTLED"
+        db.execute(
+            update(Account)
+            .where(Account.vpa == instruction.receiverVpa)
+            .values(balance_paise=Account.balance_paise + amount_paise, version=Account.version + 1)
+            .execution_options(synchronize_session=False)
+        )
     else:
-        sender.balance_paise -= amount_paise
-        receiver.balance_paise += amount_paise
-        sender.version += 1
-        receiver.version += 1
+        status = "REJECTED"
 
     tx = Transaction(
         packet_hash=packet_hash,
