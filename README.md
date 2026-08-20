@@ -119,7 +119,7 @@ In the real system this would happen organically as people walk past each other 
 
 ### Step 3 — Bridge node walks outside
 
-Click **"📡 Bridges Upload to Backend"**.
+Click **"📡 Run Staggered Upload"**.
 
 Every phone starts underground with no signal. The dashboard nominates three of them as bridges that surface at different times (`phone-stranger1` at 0s, `phone-stranger2` at 3s, `phone-stranger4` at 7s). As each one gets a signal it POSTs every packet it holds to `/api/bridge/ingest`, and the dashboard timeline fills in live.
 
@@ -134,9 +134,9 @@ Watch the **Account Balances** table — money has moved. Watch the **Transactio
 
 ### Step 4 — Demonstrate idempotency (the killer feature)
 
-Reset the mesh. Inject a single packet. Run gossip 2 times. Now **all 5 devices hold the same packet, including multiple bridges in a more complex setup**.
+Reset the mesh. Inject a single packet. Run gossip 2 times. Now **all 5 devices hold the same packet**.
 
-To really see idempotency in action, modify `app/core/mesh.py` to seed multiple bridge devices, or just:
+To really see idempotency in action:
 
 1. Click "Inject" once.
 2. Click "Gossip" twice.
@@ -164,7 +164,7 @@ This test creates one packet, fires 3 threads at `/api/bridge/ingest` simultaneo
                                        │ Bluetooth gossip
                                        ▼
         ┌─────────┐  hop   ┌─────────┐  hop   ┌─────────┐
-        │stranger1│ ─────▶ │stranger2│ ─────▶ │ bridge  │ ◀── walks outside
+        │stranger1│ ─────▶ │stranger2│ ─────▶ │stranger4│ ◀── walks outside
         └─────────┘        └─────────┘        └────┬────┘     gets 4G
                                                    │
                                                    ▼ HTTPS POST
@@ -189,7 +189,7 @@ This test creates one packet, fires 3 threads at `/api/bridge/ingest` simultaneo
 │       │                                                                 │
 │       ▼                                                                 │
 │  [5] settle() inside one SQLAlchemy transaction                         │
-│       debit sender, credit receiver, write ledger                       │
+│       atomic debit (UPDATE .. WHERE balance >= amt), credit, ledger     │
 │       packet_hash UNIQUE constraint = defense in depth                  │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -231,6 +231,15 @@ __table_args__ = (UniqueConstraint("packet_hash", name="uq_transactions_packet_h
 
 Even if 100 bridge uploads arrive at the same instant, exactly one transaction row for that packet hash can be inserted. The rest are converted to `DUPLICATE_DROPPED`.
 
+**The constraint only serialises copies of the *same* packet.** Two genuinely different payments from one account can still settle at the same instant, and nothing about the packet hash protects them. So the debit itself is atomic:
+
+```sql
+UPDATE accounts SET balance_paise = balance_paise - :amt
+WHERE vpa = :sender AND balance_paise >= :amt
+```
+
+The affected row count decides `SETTLED` vs `REJECTED`. Reading the balance into Python and writing back a computed number would let two concurrent settlements read the same starting balance and clobber each other — two ledger rows, one debit.
+
 **Why hash the ciphertext, not the packetId or the cleartext?**
 - `packetId` can be rewritten by a malicious intermediate. Two copies of the same payment could have different packetIds. Bad key.
 - The cleartext requires decryption first. We want to dedupe *before* spending CPU on RSA.
@@ -264,13 +273,13 @@ upi-offline-mesh/
 │   │   ├── crypto.py                        RSA-OAEP + AES-256-GCM encrypt/decrypt + ciphertext hash
 │   │   ├── demo.py                          Simulates sender phone packet creation
 │   │   ├── ingestion.py                     THE pipeline: decode → hash → dedupe → decrypt → freshness → settle
-│   │   └── mesh.py                          Gossip protocol across virtual devices
+│   │   └── mesh.py                          Gossip protocol + which phones surface, and when
 │   └── db/
 │       ├── models.py                        SQLite models; Transaction.packet_hash is UNIQUE
 │       ├── repositories.py                  Seeds demo accounts
 │       └── session.py                       SQLAlchemy session/engine setup
 ├── templates/dashboard.html                 The interactive demo UI
-└── tests/                                   pytest coverage for crypto, tamper, rejection, concurrency, demo flow
+└── tests/                                   pytest coverage for crypto, tamper, rejection, concurrency, staggered flow
 ```
 
 ---
@@ -286,7 +295,7 @@ upi-offline-mesh/
 | GET | `/api/mesh/state` | Current state of every virtual device |
 | POST | `/api/demo/send` | Simulate sender phone — encrypt + inject packet |
 | POST | `/api/mesh/gossip` | Run one round of gossip across the mesh |
-| POST | `/api/mesh/flush` | Bridges with internet upload to backend (parallel) |
+| POST | `/api/mesh/flush` | Nominated bridges all upload at once (parallel). Not used by the dashboard |
 | POST | `/api/mesh/bridges` | Set which phones surface, and how many seconds in |
 | GET | `/api/mesh/flush-staggered` | SSE stream: each bridge uploads when it gets a signal |
 | POST | `/api/mesh/reset` | Clear mesh + idempotency cache |
@@ -339,6 +348,9 @@ The included tests:
 - **`test_tampered_ciphertext_is_rejected_and_does_not_settle`** — flip a byte in the ciphertext, verify that `/api/bridge/ingest` returns `INVALID` instead of crashing or settling.
 - **`test_single_packet_delivered_by_three_bridges_settles_exactly_once`** — the headline test. Three threads, one packet, simultaneous delivery. Asserts exactly one `SETTLED`, two `DUPLICATE_DROPPED`, and that the sender's balance changed by exactly the amount once.
 - **`test_insufficient_funds_returns_rejected_and_records_ledger`** — valid packet but insufficient funds returns `REJECTED` with reason `"insufficient_funds"`, leaves balances unchanged, and records a ledger row.
+- **`test_three_bridges_surfacing_at_different_times_settle_exactly_once`** — the staggered flow. Three bridges surface at different moments; asserts one `SETTLED` then two `DUPLICATE_DROPPED`, all carrying the same ciphertext hash.
+- **`test_concurrent_distinct_payments_from_one_account_all_debit`** — four *different* payments delivered simultaneously. The packet-hash constraint does not serialise these, so this is what catches a lost update in the debit.
+- **`test_concurrent_payments_cannot_overdraw`** — six concurrent ₹100 payments against a ₹500 balance settle exactly five times.
 
 ---
 
