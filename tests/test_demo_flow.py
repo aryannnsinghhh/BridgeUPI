@@ -4,7 +4,7 @@ def test_dashboard_demo_flow_end_to_end(client):
         json={"senderVpa": "alice@demo", "receiverVpa": "bob@demo", "amount": 500, "pin": "1234", "ttl": 5},
     )
     assert send.status_code == 200
-    assert send.json()["injectedAt"] == "phone-alice"
+    assert send.json()["injectedAt"] == "phone-sender"
 
     first_gossip = client.post("/api/mesh/gossip")
     second_gossip = client.post("/api/mesh/gossip")
@@ -12,7 +12,12 @@ def test_dashboard_demo_flow_end_to_end(client):
     assert second_gossip.status_code == 200
 
     state = client.get("/api/mesh/state").json()
-    assert any(device["deviceId"] == "phone-bridge" and device["packetCount"] == 1 for device in state["devices"])
+    assert any(device["deviceId"] == "phone-stranger4" and device["packetCount"] == 1 for device in state["devices"])
+    # No phone is a bridge until one is nominated.
+    assert not any(device["hasInternet"] for device in state["devices"])
+
+    nominated = client.post("/api/mesh/bridges", json={"schedule": {"phone-stranger4": 0}})
+    assert nominated.status_code == 200
 
     flush = client.post("/api/mesh/flush")
     assert flush.status_code == 200

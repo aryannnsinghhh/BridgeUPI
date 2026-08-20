@@ -103,9 +103,9 @@ Choose sender, receiver, amount, PIN. Click **"📤 Inject into Mesh"**.
 - It builds a `PaymentInstruction` with a unique nonce and current timestamp.
 - It encrypts that with the server's RSA public key (using hybrid encryption — see below).
 - It wraps the ciphertext in a `MeshPacket` with a TTL of 5.
-- It hands the packet to `phone-alice`, an offline virtual device.
+- It hands the packet to `phone-sender`, an offline virtual device.
 
-You'll see `phone-alice` now holds 1 packet.
+You'll see `phone-sender` now holds 1 packet.
 
 ### Step 2 — Run gossip rounds
 
@@ -121,7 +121,7 @@ In the real system this would happen organically as people walk past each other 
 
 Click **"📡 Bridges Upload to Backend"**.
 
-`phone-bridge` is the only device with `hasInternet=true`. The dashboard simulates that phone walking outside and getting 4G. It POSTs every packet it holds to `/api/bridge/ingest`.
+Every phone starts underground with no signal. The dashboard nominates three of them as bridges that surface at different times (`phone-stranger1` at 0s, `phone-stranger2` at 3s, `phone-stranger4` at 7s). As each one gets a signal it POSTs every packet it holds to `/api/bridge/ingest`, and the dashboard timeline fills in live.
 
 The backend pipeline runs:
 1. Decode the base64 ciphertext and hash the ciphertext bytes (`SHA-256`).
@@ -140,7 +140,7 @@ To really see idempotency in action, modify `app/core/mesh.py` to seed multiple 
 
 1. Click "Inject" once.
 2. Click "Gossip" twice.
-3. Click "Flush Bridges" — only `phone-bridge` is a bridge in the default seed, so just one upload happens.
+3. Click "Run Staggered Upload" — the three bridges surface at 0s, 3s and 7s. The first settles, the other two are dropped as duplicates.
 
 To exercise the *concurrent duplicate* case properly, run the test:
 ```cmd
@@ -287,6 +287,8 @@ upi-offline-mesh/
 | POST | `/api/demo/send` | Simulate sender phone — encrypt + inject packet |
 | POST | `/api/mesh/gossip` | Run one round of gossip across the mesh |
 | POST | `/api/mesh/flush` | Bridges with internet upload to backend (parallel) |
+| POST | `/api/mesh/bridges` | Set which phones surface, and how many seconds in |
+| GET | `/api/mesh/flush-staggered` | SSE stream: each bridge uploads when it gets a signal |
 | POST | `/api/mesh/reset` | Clear mesh + idempotency cache |
 | POST | `/api/bridge/ingest` | **The production endpoint.** Real bridges POST here |
 

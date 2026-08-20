@@ -68,6 +68,28 @@
     .balance, .status-SETTLED { color: #56d364; font-weight: 700; }
     .status-REJECTED, .status-INVALID { color: #f85149; font-weight: 700; }
     .status-DUPLICATE_DROPPED { color: #d29922; font-weight: 700; }
+    .tl-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 9px 12px;
+      margin-bottom: 6px;
+      border: 1px solid #30363d;
+      border-left: 3px solid #30363d;
+      border-radius: 6px;
+      background: #0d1117;
+      transition: border-color .2s, background .2s;
+    }
+    .tl-row.pending { opacity: .55; }
+    .tl-row.live { border-left-color: #d29922; background: #1c1710; opacity: 1; }
+    .tl-row.done { border-left-color: #2ea043; opacity: 1; }
+    .tl-time {
+      font: 700 13px Consolas, monospace;
+      color: #58a6ff;
+      min-width: 52px;
+    }
+    .online-at { color: #d29922; font-size: 12px; }
     #log {
       background: #010409;
       border: 1px solid #30363d;
@@ -115,8 +137,12 @@
       <button class="secondary" onclick="gossip()">Run Gossip Round</button>
     </div>
     <div class="step">
-      <strong>3. Bridge upload</strong>
-      <button class="secondary" onclick="flushBridges()">Bridges Upload to Backend</button>
+      <strong>3. Bridge uploads &mdash; three phones surface at different times</strong>
+      <div class="muted">Seconds after "everyone walks out" that each phone actually finds a signal.</div>
+      <label class="muted">phone-stranger1 <input id="delayA" type="number" value="0" min="0" step="1" style="width:64px"></label>
+      <label class="muted">phone-stranger2 <input id="delayB" type="number" value="3" min="0" step="1" style="width:64px"></label>
+      <label class="muted">phone-stranger4 <input id="delayC" type="number" value="7" min="0" step="1" style="width:64px"></label>
+      <button class="secondary" onclick="flushStaggered()">Run Staggered Upload</button>
     </div>
     <div class="step">
       <strong>4. Reset and repeat duplicates</strong>
@@ -135,6 +161,11 @@
       <table id="accounts-table"><thead><tr><th>VPA</th><th>Holder</th><th>Balance</th></tr></thead><tbody></tbody></table>
     </section>
   </div>
+
+  <section style="margin-top:16px">
+    <h2>Bridge Upload Timeline</h2>
+    <div id="timeline" class="muted">Inject a payment, gossip twice, then run a staggered upload.</div>
+  </section>
 
   <section style="margin-top:16px">
     <h2>Transaction Ledger</h2>
@@ -158,7 +189,9 @@ async function refresh() {
   document.getElementById("devices").innerHTML = mesh.devices.map(d => `
     <div class="device ${d.hasInternet ? "bridge" : ""}">
       <strong>${d.deviceId}</strong>
-      <span class="muted">${d.hasInternet ? "4G bridge" : "offline"}; holding ${d.packetCount} packet(s)</span>
+      <span class="muted">${d.hasInternet
+          ? `4G bridge <span class="online-at">(signal at +${d.onlineAtSeconds}s)</span>`
+          : "offline"}; holding ${d.packetCount} packet(s)</span>
       <div>${d.packetIds.map(id => `<span class="packet-id">${id}</span>`).join("")}</div>
     </div>`).join("");
   document.getElementById("cacheInfo").textContent = "Idempotency cache size: " + mesh.idempotencyCacheSize;
@@ -184,7 +217,7 @@ async function sendPacket() {
     amount: Number(document.getElementById("amount").value),
     pin: document.getElementById("pin").value,
     ttl: 5,
-    startDevice: "phone-alice"
+    startDevice: "phone-sender"
   };
   const result = await fetch("/api/demo/send", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}).then(r => r.json());
   log("Packet " + result.packetId.substring(0, 8) + " encrypted and injected at " + result.injectedAt);
@@ -197,11 +230,88 @@ async function gossip() {
   await refresh();
 }
 
-async function flushBridges() {
-  const result = await fetch("/api/mesh/flush", {method: "POST"}).then(r => r.json());
-  log(result.uploadsAttempted + " bridge upload(s)");
-  result.results.forEach(r => log(r.bridgeNode + " packet " + r.packetId + " -> " + r.outcome + (r.reason ? " (" + r.reason + ")" : "")));
+const STAGGER_INPUTS = [
+  ["phone-stranger1", "delayA"],
+  ["phone-stranger2", "delayB"],
+  ["phone-stranger4", "delayC"],
+];
+
+async function flushStaggered() {
+  const schedule = {};
+  STAGGER_INPUTS.forEach(([device, inputId]) => {
+    schedule[device] = Number(document.getElementById(inputId).value);
+  });
+
+  const configured = await fetch("/api/mesh/bridges", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({schedule}),
+  });
+  if (!configured.ok) {
+    log("could not configure bridges: " + (await configured.text()));
+    return;
+  }
   await refresh();
+
+  const timeline = document.getElementById("timeline");
+  const source = new EventSource("/api/mesh/flush-staggered");
+
+  source.onmessage = async (event) => {
+    const e = JSON.parse(event.data);
+
+    if (e.type === "start") {
+      if (e.uploadsScheduled === 0) {
+        timeline.innerHTML = '<div class="muted">No bridge is holding a packet yet \u2014 inject a payment and run gossip first.</div>';
+        source.close();
+        return;
+      }
+      timeline.innerHTML = e.schedule.map((row, i) => `
+        <div class="tl-row pending" id="tl-${i}">
+          <span class="tl-time">+${row.atSeconds}s</span>
+          <strong>${row.bridgeNode}</strong>
+          <span class="packet-id">${row.packetId}</span>
+          <span class="muted">still underground, waiting for signal\u2026</span>
+        </div>`).join("");
+      markNextLive(e.schedule);
+      log("staggered upload armed: " + e.uploadsScheduled + " bridge(s)");
+      return;
+    }
+
+    if (e.type === "upload") {
+      const row = document.getElementById("tl-" + e.index);
+      row.className = "tl-row done";
+      row.innerHTML = `
+        <span class="tl-time">+${e.actualAtSeconds}s</span>
+        <strong>${e.bridgeNode}</strong>
+        <span class="packet-id">${e.packetId}</span>
+        <span class="status-${e.outcome}">${e.outcome}</span>
+        ${e.reason ? `<span class="muted">(${e.reason})</span>` : ""}
+        ${e.transactionId ? `<span class="muted">tx #${e.transactionId}</span>` : ""}
+        <span class="muted">sha256 ${e.packetHash}\u2026</span>`;
+      log(e.bridgeNode + " surfaced at +" + e.actualAtSeconds + "s -> " + e.outcome);
+      markNextLive();
+      await refresh();
+      return;
+    }
+
+    if (e.type === "done") {
+      source.close();
+      log("staggered upload finished in " + e.elapsedSeconds + "s");
+      await refresh();
+    }
+  };
+
+  source.onerror = () => {
+    source.close();
+    log("timeline stream closed");
+  };
+}
+
+function markNextLive() {
+  const next = document.querySelector("#timeline .tl-row.pending");
+  if (next) {
+    next.classList.add("live");
+  }
 }
 
 async function resetMesh() {

@@ -29,6 +29,12 @@ class DemoSendRequest(BaseModel):
     startDevice: str | None = None
 
 
+class BridgeScheduleRequest(BaseModel):
+    """Maps device id -> seconds after flush when that phone gets a signal."""
+
+    schedule: dict[str, float]
+
+
 class IngestResult(BaseModel):
     outcome: Literal["SETTLED", "REJECTED", "DUPLICATE_DROPPED", "INVALID"]
     packetHash: str
